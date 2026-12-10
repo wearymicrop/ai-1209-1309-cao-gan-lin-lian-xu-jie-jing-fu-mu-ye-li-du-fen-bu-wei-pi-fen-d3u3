@@ -1,0 +1,1 @@
+# Pure Python 3.11 stdlib runtime; zero third-party packages.

@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "glycryst-align"
+version = "0.1.0"
+description = "Glyphosate continuous crystallizer PSD micro-batch shard folding and permutation invariance"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

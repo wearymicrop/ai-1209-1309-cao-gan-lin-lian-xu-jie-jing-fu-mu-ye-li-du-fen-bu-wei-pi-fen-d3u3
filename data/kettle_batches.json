@@ -1,0 +1,17 @@
+{
+  "dedup_key": "cryst-run-20261209-01",
+  "window_floor_ts": 1765400000,
+  "window_ceil_ts": 1765403600,
+  "snapshots": [
+    {"snap_id": "G-001", "kettle_code": "K01", "event_ts": 1765400200, "supersat_ratio": 1.21, "agitator_rpm": 172.0, "mother_ph": 2.52, "sieve_bins": [0.09, 0.20, 0.42, 0.22, 0.07], "d50_micron": 171.0, "vacant_tank": false, "seeding_stage": false, "campaign_lot": "camp-a1"},
+    {"snap_id": "G-002", "kettle_code": "K02", "event_ts": 1765400500, "supersat_ratio": 1.27, "agitator_rpm": 188.0, "mother_ph": 2.40, "sieve_bins": [0.13, 0.25, 0.38, 0.18, 0.06], "d50_micron": 159.0, "vacant_tank": false, "seeding_stage": false, "campaign_lot": "camp-a1"},
+    {"snap_id": "G-003", "kettle_code": "K03", "event_ts": 1765400800, "supersat_ratio": 1.32, "agitator_rpm": 195.0, "mother_ph": 2.38, "sieve_bins": [0.17, 0.26, 0.35, 0.16, 0.06], "d50_micron": 154.0, "vacant_tank": false, "seeding_stage": true, "campaign_lot": "camp-a2"},
+    {"snap_id": "G-004", "kettle_code": "K04", "event_ts": 1765401100, "supersat_ratio": 1.19, "agitator_rpm": 168.0, "mother_ph": 2.58, "sieve_bins": [0.08, 0.18, 0.43, 0.24, 0.07], "d50_micron": 174.5, "vacant_tank": false, "seeding_stage": false, "campaign_lot": "camp-a2"},
+    {"snap_id": "G-005", "kettle_code": "RINSE", "event_ts": 1765401400, "supersat_ratio": 0.0, "agitator_rpm": 0.0, "mother_ph": 0.0, "sieve_bins": [0.0, 0.0, 0.0, 0.0, 0.0], "d50_micron": 0.0, "vacant_tank": true, "seeding_stage": false, "campaign_lot": "camp-pad"},
+    {"snap_id": "G-006", "kettle_code": "K05", "event_ts": 1765401700, "supersat_ratio": 1.25, "agitator_rpm": 182.0, "mother_ph": 2.46, "sieve_bins": [0.11, 0.22, 0.40, 0.20, 0.07], "d50_micron": 164.0, "vacant_tank": false, "seeding_stage": false, "campaign_lot": "camp-b1"},
+    {"snap_id": "G-007", "kettle_code": "K06", "event_ts": 1765402000, "supersat_ratio": 1.22, "agitator_rpm": 176.0, "mother_ph": 2.49, "sieve_bins": [0.10, 0.21, 0.41, 0.21, 0.07], "d50_micron": 168.5, "vacant_tank": false, "seeding_stage": false, "campaign_lot": "camp-b1"},
+    {"snap_id": "G-008", "kettle_code": "K07", "event_ts": 1765402300, "supersat_ratio": 1.29, "agitator_rpm": 190.0, "mother_ph": 2.36, "sieve_bins": [0.15, 0.25, 0.37, 0.17, 0.06], "d50_micron": 157.0, "vacant_tank": false, "seeding_stage": true, "campaign_lot": "camp-b2"},
+    {"snap_id": "G-009", "kettle_code": "K08", "event_ts": 1765402600, "supersat_ratio": 1.20, "agitator_rpm": 170.0, "mother_ph": 2.55, "sieve_bins": [0.09, 0.19, 0.42, 0.23, 0.07], "d50_micron": 172.0, "vacant_tank": false, "seeding_stage": false, "campaign_lot": "camp-b2"},
+    {"snap_id": "G-010", "kettle_code": "K09", "event_ts": 1765404900, "supersat_ratio": 1.40, "agitator_rpm": 220.0, "mother_ph": 2.10, "sieve_bins": [0.45, 0.25, 0.15, 0.10, 0.05], "d50_micron": 92.0, "vacant_tank": false, "seeding_stage": false, "campaign_lot": "camp-future"}
+  ]
+}
