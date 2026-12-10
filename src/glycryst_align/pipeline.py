@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -80,6 +81,7 @@ class CrystallizerCoordinator:
         pol = self.vault.load_policy(policy_id) if policy_id is not None else self.vault.current_policy()
         canonical = {
             "policy_id": pol.policy_id,
+            "policy_fingerprint": self.vault.fingerprint_payload(pol.to_json_obj()),
             "window_floor_ts": bounds.window_floor_ts,
             "window_ceil_ts": bounds.window_ceil_ts,
             "snapshots": sorted(
@@ -121,6 +123,7 @@ class CrystallizerCoordinator:
             epoch = self.accum.absorb_carry(epoch, carry)
 
         upd = self.accum.finalize_step(epoch, policy=pol)
+        decision = self.accum.plan_publish_gate(pol, upd)
         psd = (
             self.folder.readout(epoch.carry)
             if epoch.carry is not None
@@ -142,6 +145,7 @@ class CrystallizerCoordinator:
             "psd_metrics": psd.to_json_obj(),
             "update": upd.to_json_obj(),
             "fines_arbiter": arb.to_json_obj(),
+            "publish": decision.to_json_obj(),
             "seen_kettles_total": seen_total,
         }
         sealed = self.vault.seal_checkpoint(
@@ -155,6 +159,7 @@ class CrystallizerCoordinator:
             digest_hex=digest,
             reply_payload=reply,
         )
+        self.accum.commit_publish_gate(decision)
         reply["ckpt_key"] = sealed.ckpt_key
         reply["row_seq"] = sealed.row_seq
         return reply
@@ -168,9 +173,90 @@ class CrystallizerCoordinator:
             "restored_ckpt": out.restored_ckpt.to_json_obj(),
         }
 
+    def rollback_policy(
+        self,
+        policy_id: str,
+        note: str = "",
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Roll the active policy back to `policy_id`, resuming its original parameters."""
+        out = self.vault.rollback_policy(
+            target_policy_id=policy_id,
+            note=note,
+            expected_revision=expected_revision,
+        )
+        return out.to_json_obj()
+
+    def rescale_current_policy(
+        self,
+        scale_widths: Sequence[float],
+        centers: Sequence[float] | None = None,
+        note: str = "",
+        min_calib_batches: int = 2,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Change sieve-scale widths (and optionally centers) on the current revision.
+
+        The revision number is kept, the tip checkpoint's weights are analytically
+        rebased onto the new scale (old weights are never reused verbatim), the
+        original baseline stays in the checkpoint chain, and the publish gate
+        reopens until `min_calib_batches` batches converge within the D50 residual
+        limit.
+        """
+        widths = tuple(float(w) for w in scale_widths)
+        if len(widths) != 3 or not all(math.isfinite(w) for w in widths):
+            raise ValueError("scale_widths must contain exactly 3 finite floats")
+        pol = self.vault.current_policy()
+        if centers is None:
+            new_centers = (pol.supersat_center, pol.rpm_center, pol.ph_center)
+        else:
+            new_centers = tuple(float(c) for c in centers)
+            if len(new_centers) != 3 or not all(math.isfinite(c) for c in new_centers):
+                raise ValueError("centers must contain exactly 3 finite floats")
+        tip = self.vault.latest_ckpt(pol.policy_id)
+        new_params, new_intercept, channel_flags = SieveScaleService.rebase_params(
+            tip.params,
+            tip.intercept,
+            old_centers=(pol.supersat_center, pol.rpm_center, pol.ph_center),
+            old_widths=pol.scale_widths,
+            new_centers=new_centers,
+            new_widths=widths,
+            zero_spread_floor=pol.zero_spread_floor,
+        )
+        new_pol = pol._replace(
+            supersat_center=new_centers[0],
+            rpm_center=new_centers[1],
+            ph_center=new_centers[2],
+            scale_widths=(widths[0], widths[1], widths[2]),
+        )
+        outcome = self.vault.rescale_policy(
+            new_pol,
+            rebased_params=new_params,
+            rebased_intercept=new_intercept,
+            note=note,
+            expected_revision=expected_revision,
+            min_calib_batches=min_calib_batches,
+        )
+        return {
+            "rescale": outcome.to_json_obj(),
+            "rebase_channels": list(channel_flags),
+            "gate": self.publish_gate_status(pol.policy_id),
+        }
+
+    def publish_gate_status(self, policy_id: str | None = None) -> dict[str, Any]:
+        pol = self.vault.load_policy(policy_id) if policy_id is not None else self.vault.current_policy()
+        gate = self.vault.read_publish_gate(pol.policy_id)
+        return {
+            "policy_id": pol.policy_id,
+            "revision_no": pol.revision_no,
+            "state": gate.state if gate is not None else "PUBLISHED",
+            "gate": gate.to_json_obj() if gate is not None else None,
+        }
+
     def readiness(self) -> dict[str, Any]:
         pol = self.vault.current_policy()
         tip = self.vault.latest_ckpt(pol.policy_id)
+        gate = self.vault.read_publish_gate(pol.policy_id)
         return {
             "ok": True,
             "package": "glycryst_align",
@@ -179,4 +265,5 @@ class CrystallizerCoordinator:
             "ckpt_key": tip.ckpt_key,
             "row_seq": tip.row_seq,
             "seen_kettles": tip.seen_kettles,
+            "publish_state": gate.state if gate is not None else "PUBLISHED",
         }

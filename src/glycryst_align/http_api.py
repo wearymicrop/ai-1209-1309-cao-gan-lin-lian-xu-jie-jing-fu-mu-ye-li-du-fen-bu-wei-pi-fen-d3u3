@@ -19,7 +19,10 @@ class GlyCrystApi:
         ("GET", "/healthz"),
         ("GET", "/routes"),
         ("GET", "/cryst/v1/policy"),
+        ("GET", "/cryst/v1/policy/gate"),
         ("GET", "/cryst/v1/quarantine"),
+        ("POST", "/cryst/v1/policy/rollback"),
+        ("POST", "/cryst/v1/policy/rescale"),
         ("POST", "/cryst/v1/kettles/fold"),
         ("POST", "/cryst/v1/kettles/verify"),
         ("POST", "/cryst/v1/kettles/retract"),
@@ -56,12 +59,31 @@ class GlyCrystApi:
                     }
                 case ("GET", "/cryst/v1/policy"):
                     return int(HTTPStatus.OK), self.coordinator.vault.current_policy().to_json_obj()
+                case ("GET", "/cryst/v1/policy/gate"):
+                    pid = body.get("policy_id")
+                    return int(HTTPStatus.OK), self.coordinator.publish_gate_status(
+                        str(pid) if pid is not None else None
+                    )
                 case ("GET", "/cryst/v1/quarantine"):
                     recs = self.coordinator.vault.read_quarantine(limit=50)
                     return int(HTTPStatus.OK), {
                         "count": len(recs),
                         "records": [r.to_json_obj() for r in recs],
                     }
+                case ("POST", "/cryst/v1/policy/rollback"):
+                    ans = self.coordinator.rollback_policy(
+                        policy_id=str(body["policy_id"]),
+                        note=str(body.get("note", "api_rollback")),
+                    )
+                    return int(HTTPStatus.OK), ans
+                case ("POST", "/cryst/v1/policy/rescale"):
+                    ans = self.coordinator.rescale_current_policy(
+                        scale_widths=body["scale_widths"],
+                        centers=body.get("centers"),
+                        note=str(body.get("note", "api_rescale")),
+                        min_calib_batches=int(body.get("min_calib_batches", 2)),
+                    )
+                    return int(HTTPStatus.OK), ans
                 case ("POST", "/cryst/v1/kettles/fold"):
                     bounds = TimeBounds(int(body["window_floor_ts"]), int(body["window_ceil_ts"]))
                     snaps = self.coordinator.intake.parse_snapshots(body["snapshots"])

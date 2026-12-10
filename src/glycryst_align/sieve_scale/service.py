@@ -122,6 +122,63 @@ class SieveScaleService:
         )
 
     @staticmethod
+    def rebase_params(
+        params: tuple[float, float, float],
+        intercept: float,
+        old_centers: tuple[float, float, float],
+        old_widths: tuple[float, float, float],
+        new_centers: tuple[float, float, float],
+        new_widths: tuple[float, float, float],
+        zero_spread_floor: float = 1e-12,
+    ) -> tuple[tuple[float, float, float], float, tuple[str, str, str]]:
+        """Analytically convert D50 model weights across a same-version scale change.
+
+        With x_i = (raw_i - c_i) / w_i and x'_i = (raw_i - c'_i) / w'_i, prediction
+        continuity (b + p·x == b' + p'·x' for every raw input) requires
+        p'_i = p_i * w'_i / w_i and b' = b + Σ p_i (c'_i - c_i) / w_i. Old weights are
+        therefore never carried over verbatim: channels whose old or new width is
+        degenerate (non-finite or below the zero-spread floor) are reset to zero and
+        flagged, since their old weight carries no usable information.
+        """
+        out_params: list[float] = []
+        flags: list[str] = []
+        shift = Fraction(0)
+        for idx in range(3):
+            old_w = old_widths[idx]
+            new_w = new_widths[idx]
+            old_live = math.isfinite(old_w) and abs(old_w) > zero_spread_floor
+            new_live = math.isfinite(new_w) and abs(new_w) > zero_spread_floor
+            p_q = SieveScaleService.to_quantized_fraction(params[idx])
+            if old_live:
+                old_wq = SieveScaleService.to_quantized_fraction(abs(old_w))
+                c_old = SieveScaleService.to_quantized_fraction(old_centers[idx])
+                c_new = SieveScaleService.to_quantized_fraction(new_centers[idx])
+                shift += p_q * (c_new - c_old) / old_wq
+            else:
+                old_wq = Fraction(0)
+            if old_live and new_live:
+                new_wq = SieveScaleService.to_quantized_fraction(abs(new_w))
+                rebased = p_q * new_wq / old_wq
+                out_params.append(SieveScaleService.fraction_to_safe_float(rebased))
+                flags.append("converted")
+            elif not old_live and new_live:
+                out_params.append(0.0)
+                flags.append("reset_dead_old_channel")
+            elif old_live and not new_live:
+                out_params.append(0.0)
+                flags.append("masked_dead_new_channel")
+            else:
+                out_params.append(0.0)
+                flags.append("dead_both_channels")
+        b_q = SieveScaleService.to_quantized_fraction(intercept)
+        new_intercept = SieveScaleService.fraction_to_safe_float(b_q + shift)
+        return (
+            (out_params[0], out_params[1], out_params[2]),
+            new_intercept,
+            (flags[0], flags[1], flags[2]),
+        )
+
+    @staticmethod
     def to_quantized_fraction(value: float) -> Fraction:
         if value == 0.0:
             return Fraction(0)

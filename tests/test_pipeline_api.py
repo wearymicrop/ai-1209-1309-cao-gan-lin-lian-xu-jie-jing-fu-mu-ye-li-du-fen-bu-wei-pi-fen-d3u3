@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stdout
 from urllib.request import urlopen
 
-from glycryst_align.batch_vault.contracts import VaultLockConflict
+from glycryst_align.batch_vault.contracts import CrystalPolicyRev, VaultLockConflict
 from glycryst_align.cli import invoke as cli_invoke
 from glycryst_align.http_api import GlyCrystApi, make_glycryst_httpd
 from glycryst_align.pipeline import CrystallizerCoordinator
@@ -89,6 +89,83 @@ class TestGlyCrystPipelineApi(unittest.TestCase):
         s400, _ = self.api.dispatch("POST", "/cryst/v1/kettles/fold", b"{bad")
         self.assertEqual(s400, 400)
 
+    def test_api_policy_rescale_gate_and_rollback_routes(self) -> None:
+        dk, bounds, snaps = self.coord.load_bundled_batch()
+        payload = json.dumps(
+            {
+                "dedup_key": dk,
+                "window_floor_ts": bounds.window_floor_ts,
+                "window_ceil_ts": bounds.window_ceil_ts,
+                "snapshots": [s.to_mapping() for s in snaps],
+            }
+        ).encode("utf-8")
+        s0, _ = self.api.dispatch("POST", "/cryst/v1/kettles/fold", payload)
+        self.assertEqual(s0, 200)
+
+        s_rs, b_rs = self.api.dispatch(
+            "POST",
+            "/cryst/v1/policy/rescale",
+            json.dumps({"scale_widths": [0.3, 80.0, 0.5], "note": "api_widen", "min_calib_batches": 2}).encode("utf-8"),
+        )
+        self.assertEqual(s_rs, 200)
+        self.assertEqual(b_rs["rescale"]["policy"]["revision_no"], 1)
+        self.assertEqual(b_rs["rescale"]["new_widths"], [0.3, 80.0, 0.5])
+        self.assertEqual(b_rs["gate"]["state"], "CALIBRATING")
+
+        s_g, b_g = self.api.dispatch("GET", "/cryst/v1/policy/gate")
+        self.assertEqual(s_g, 200)
+        self.assertEqual(b_g["state"], "CALIBRATING")
+        self.assertEqual(b_g["gate"]["min_batches"], 2)
+
+        # Two calibration batches under new dedup keys converge and publish.
+        for rnd in (1, 2):
+            cal_body = json.loads(payload)
+            cal_body["dedup_key"] = f"{dk}-api-cal-{rnd}"
+            s_c, b_c = self.api.dispatch("POST", "/cryst/v1/kettles/fold", json.dumps(cal_body).encode("utf-8"))
+            self.assertEqual(s_c, 200)
+        self.assertTrue(b_c["publish"]["published"])
+        s_h, b_h = self.api.dispatch("GET", "/healthz")
+        self.assertEqual(s_h, 200)
+        self.assertEqual(b_h["publish_state"], "PUBLISHED")
+
+        # Rolling back to the already-active policy is a conflict; after a real
+        # switch the rollback route restores the original policy and its params.
+        s_c1, _ = self.api.dispatch(
+            "POST", "/cryst/v1/policy/rollback", json.dumps({"policy_id": "cryst-p1"}).encode("utf-8")
+        )
+        self.assertEqual(s_c1, 409)
+        self.coord.vault.activate_policy(
+            CrystalPolicyRev("cryst-p2", 1, 1.30, 170.0, 2.50, (0.20, 50.0, 0.6)),
+            expected_revision=1,
+        )
+        s_rb, b_rb = self.api.dispatch(
+            "POST", "/cryst/v1/policy/rollback", json.dumps({"policy_id": "cryst-p1", "note": "api_rb"}).encode("utf-8")
+        )
+        self.assertEqual(s_rb, 200)
+        self.assertEqual(b_rb["policy"]["policy_id"], "cryst-p1")
+        self.assertEqual(b_rb["previous_policy_id"], "cryst-p2")
+        s_p, b_p = self.api.dispatch("GET", "/cryst/v1/policy")
+        self.assertEqual(s_p, 200)
+        self.assertEqual(b_p["policy_id"], "cryst-p1")
+
+        s_r, b_r = self.api.dispatch("GET", "/routes")
+        self.assertEqual(s_r, 200)
+        paths = {r["path"] for r in b_r["routes"]}
+        self.assertIn("/cryst/v1/policy/rescale", paths)
+        self.assertIn("/cryst/v1/policy/rollback", paths)
+        self.assertIn("/cryst/v1/policy/gate", paths)
+
+    def test_api_rescale_validation_errors(self) -> None:
+        s_bad, b_bad = self.api.dispatch(
+            "POST", "/cryst/v1/policy/rescale", json.dumps({"scale_widths": [0.3, 80.0]}).encode("utf-8")
+        )
+        self.assertEqual(s_bad, 400)
+        self.assertIn("error", b_bad)
+        s_nan, _ = self.api.dispatch(
+            "POST", "/cryst/v1/policy/rescale", json.dumps({"scale_widths": [0.3, float("inf"), 0.5]}).encode("utf-8")
+        )
+        self.assertEqual(s_nan, 400)
+
     def test_ephemeral_httpd_smoke(self) -> None:
         httpd = make_glycryst_httpd(self.api, host="127.0.0.1", port=0)
         port = httpd.server_address[1]
@@ -109,6 +186,7 @@ class TestGlyCrystPipelineApi(unittest.TestCase):
             (["demo"], "demo"),
             (["bench", "--items", "120", "--batches", "4"], "bench"),
             (["fault-replay"], "fault-replay"),
+            (["gate-replay"], "gate-replay"),
         ):
             buf = io.StringIO()
             with redirect_stdout(buf):
@@ -116,6 +194,10 @@ class TestGlyCrystPipelineApi(unittest.TestCase):
             self.assertEqual(rc, 0)
             parsed = json.loads(buf.getvalue())
             self.assertEqual(parsed["action"], act)
+        gate_report = parsed["report"]
+        self.assertEqual(gate_report["gate"]["state"], "PUBLISHED")
+        self.assertEqual(gate_report["rollback"]["policy"]["policy_id"], "cryst-p1")
+        self.assertTrue(any(t["category"] == "PREDICTION_PUBLISHED" for t in gate_report["traces"]))
 
 
 if __name__ == "__main__":

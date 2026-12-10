@@ -46,14 +46,24 @@
 - `cryst_vault_ckpts`：存储按单调序号索引的模型参数、截距、累积样本数及提交/撤回状态。
 - `cryst_dedup_keys`：存储幂等键、载荷摘要与缓存响应，防重复提交。
 - `cryst_quarantined_kettles`：存储细晶爆发隔离或降权釜位记录。
-- `cryst_trace_entries`：存储版本发布、检查点提交与撤回回滚的追踪事件。
+- `cryst_trace_entries`：存储版本发布、检查点提交、撤回回滚、政策回滚、同版改尺度与发布闸门裁决的追踪事件。
+- `cryst_publish_gates`：按 `policy_id` 存储预测发布闸门状态（`CALIBRATING`/`PUBLISHED`）、最少校准批数、已校准批数、最近偏差与裁决依据。
 
 ## 3. HTTP 接口契约
 
-- `GET /healthz` -> `200 {"ok": true, "policy_id": "...", "revision_no": N, "ckpt_key": "..."}`
+- `GET /healthz` -> `200 {"ok": true, "policy_id": "...", "revision_no": N, "ckpt_key": "...", "publish_state": "..."}`
 - `GET /routes` -> `200 {"routes": [...]}`
 - `GET /cryst/v1/policy` -> `200 {CrystalPolicyRev JSON}`
+- `GET /cryst/v1/policy/gate` -> `200 {"policy_id": "...", "revision_no": N, "state": "...", "gate": {PublishGateRow JSON} | null}`
 - `GET /cryst/v1/quarantine` -> `200 {"count": N, "records": [...]}`
-- `POST /cryst/v1/kettles/fold` -> 接收 `dedup_key`, `window_floor_ts`, `window_ceil_ts`, `snapshots`；返回折叠 PSD、更新参数与检查点键。
+- `POST /cryst/v1/policy/rollback` -> 接收 `policy_id`, `note`；将生效政策回滚至指定政策并返回其原检查点参数。
+- `POST /cryst/v1/policy/rescale` -> 接收 `scale_widths`，可选 `centers`, `note`, `min_calib_batches`；同修订号改筛分尺度、解析重定基权重并重开发布闸门。
+- `POST /cryst/v1/kettles/fold` -> 接收 `dedup_key`, `window_floor_ts`, `window_ceil_ts`, `snapshots`；返回折叠 PSD、更新参数、检查点键与 `publish` 发布裁决。
 - `POST /cryst/v1/kettles/verify` -> 接收 `window_floor_ts`, `window_ceil_ts`, `snapshots`；返回批前批后对账与五态等价报告。
 - `POST /cryst/v1/kettles/retract` -> 接收 `campaign_lot`, `note`；撤回指定生产批次并返回回滚后检查点。
+
+## 4. 版本回滚、同版改尺度与发布闸门语义
+
+- **政策回滚**：`rollback_policy` 不新建修订号，仅将 `current_flag` 切回目标政策；目标政策的 LIVE 检查点链保持原样，后续折叠与下游校验（`verify`、`healthz` 等默认按生效政策走）自动接续原参数。回滚动作写入 `POLICY_ROLLBACK` 追踪事件。
+- **同版改尺度**：`rescale_policy` 保持 `revision_no` 不变，原地更新政策 JSON；旧权重按 `p'_i = p_i·w'_i/w_i`、`b' = b + Σ p_i(c'_i−c_i)/w_i` 解析重定基（零方差死通道权重归零并标记），新检查点链接在原基准之上（`prev_ckpt_key` 链与 `seen_kettles` 均保留），同时写入 `POLICY_RESCALED` 事件并重开发布闸门。跨越改尺度检查点的批次撤回会被拒绝，须先反向改回尺度。
+- **发布闸门**：改尺度后闸门进入 `CALIBRATING`，首批预测默认不发布；每批仅以当批加权残差偏差评估（O(1)，不做全量重算），须累计不少于 `min_batches` 个校准批且偏差不超过 `d50_residual_limit` 才转为 `PUBLISHED`。每次裁决（`PREDICTION_PUBLISHED`/`PREDICTION_DEFERRED`）连同批数、偏差与限值写入追踪表作为发布依据。激活同政策的新修订号会清除其旧闸门状态。

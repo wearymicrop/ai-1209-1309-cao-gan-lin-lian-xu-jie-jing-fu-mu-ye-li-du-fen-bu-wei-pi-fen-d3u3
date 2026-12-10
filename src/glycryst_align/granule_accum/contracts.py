@@ -9,6 +9,37 @@ class PolicyEpochError(ValueError):
     """Raised when accumulated carries and crystallization policy revisions disagree."""
 
 
+class PublishDecision(NamedTuple):
+    """Publish-gate verdict for one sealed batch.
+
+    `gate_open` is True only when a CALIBRATING gate actually consumed this batch;
+    commit_publish_gate persists a verdict only in that case, so the common
+    no-gate path stays O(1) and write-free.
+    """
+
+    policy_id: str
+    state: str
+    published: bool
+    gate_open: bool
+    seen_batches: int
+    min_batches: int
+    last_dev_um: float
+    limit_um: float
+    reason: str
+
+    def to_json_obj(self) -> dict[str, Any]:
+        return {
+            "policy_id": self.policy_id,
+            "state": self.state,
+            "published": self.published,
+            "seen_batches": self.seen_batches,
+            "min_batches": self.min_batches,
+            "last_dev_um": self.last_dev_um,
+            "limit_um": self.limit_um,
+            "reason": self.reason,
+        }
+
+
 class GranuleLedgerState(NamedTuple):
     policy_id: str
     revision_no: int

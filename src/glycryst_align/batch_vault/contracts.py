@@ -128,6 +128,83 @@ class RetractOutcome(NamedTuple):
     note: str
 
 
+class PolicyRollbackOutcome(NamedTuple):
+    """Result of rolling the active crystallization policy back to a prior policy.
+
+    The rolled-back policy keeps its stored revision and its LIVE checkpoint chain,
+    so downstream folding and verification resume from the original parameters.
+    """
+
+    policy: CrystalPolicyRev
+    restored_ckpt: VaultCheckpoint
+    previous_policy_id: str
+    previous_revision_no: int
+    note: str
+
+    def to_json_obj(self) -> dict[str, Any]:
+        return {
+            "policy": self.policy.to_json_obj(),
+            "restored_ckpt": self.restored_ckpt.to_json_obj(),
+            "previous_policy_id": self.previous_policy_id,
+            "previous_revision_no": self.previous_revision_no,
+            "note": self.note,
+        }
+
+
+class RescaleOutcome(NamedTuple):
+    """Result of a same-revision sieve-scale change with rebased model weights."""
+
+    policy: CrystalPolicyRev
+    ckpt: VaultCheckpoint
+    old_params: tuple[float, float, float]
+    new_params: tuple[float, float, float]
+    old_intercept: float
+    new_intercept: float
+    old_widths: tuple[float, float, float]
+    new_widths: tuple[float, float, float]
+    note: str
+
+    def to_json_obj(self) -> dict[str, Any]:
+        return {
+            "policy": self.policy.to_json_obj(),
+            "ckpt": self.ckpt.to_json_obj(),
+            "old_params": list(self.old_params),
+            "new_params": list(self.new_params),
+            "old_intercept": self.old_intercept,
+            "new_intercept": self.new_intercept,
+            "old_widths": list(self.old_widths),
+            "new_widths": list(self.new_widths),
+            "note": self.note,
+        }
+
+
+class PublishGateRow(NamedTuple):
+    """Persisted publish-gate state deciding when D50 predictions may be released."""
+
+    policy_id: str
+    revision_no: int
+    state: str
+    opened_by: str
+    min_batches: int
+    seen_batches: int
+    last_dev_um: float
+    rationale: dict[str, Any]
+    updated_ts: int
+
+    def to_json_obj(self) -> dict[str, Any]:
+        return {
+            "policy_id": self.policy_id,
+            "revision_no": self.revision_no,
+            "state": self.state,
+            "opened_by": self.opened_by,
+            "min_batches": self.min_batches,
+            "seen_batches": self.seen_batches,
+            "last_dev_um": self.last_dev_um,
+            "rationale": dict(self.rationale),
+            "updated_ts": self.updated_ts,
+        }
+
+
 class TraceRow(NamedTuple):
     trace_id: int
     category: str

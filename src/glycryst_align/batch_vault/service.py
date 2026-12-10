@@ -10,7 +10,10 @@ from typing import Any
 from glycryst_align.batch_vault.contracts import (
     CrystalPolicyRev,
     DedupEntry,
+    PolicyRollbackOutcome,
+    PublishGateRow,
     QuarantinedKettle,
+    RescaleOutcome,
     RetractOutcome,
     TraceRow,
     VaultCheckpoint,
@@ -46,7 +49,15 @@ VAULT_TABLES = [
         "trace_id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL, target_key TEXT NOT NULL, "
         "policy_id TEXT NOT NULL, info_json TEXT NOT NULL, when_ts INTEGER NOT NULL",
     ),
+    (
+        "cryst_publish_gates",
+        "policy_id TEXT PRIMARY KEY, revision_no INTEGER NOT NULL, state TEXT NOT NULL, "
+        "opened_by TEXT NOT NULL, min_batches INTEGER NOT NULL, seen_batches INTEGER NOT NULL, "
+        "last_dev_um REAL NOT NULL, rationale_json TEXT NOT NULL, updated_ts INTEGER NOT NULL",
+    ),
 ]
+
+RESCALE_DEDUP_PREFIX = "rescale:"
 
 
 class BatchVaultRepository:
@@ -80,8 +91,9 @@ class BatchVaultRepository:
         now_ts = int(time.time())
         with self._cx:
             live = self._cx.execute(
-                "SELECT revision_no FROM cryst_policy_revs WHERE current_flag = 1"
+                "SELECT policy_id, revision_no FROM cryst_policy_revs WHERE current_flag = 1"
             ).fetchone()
+            live_pid = str(live["policy_id"]) if live else None
             live_rev = int(live["revision_no"]) if live else 0
             if expected_revision is not None and live_rev != expected_revision:
                 raise VaultLockConflict(
@@ -97,12 +109,27 @@ class BatchVaultRepository:
                 )
             if set_current:
                 self._cx.execute("UPDATE cryst_policy_revs SET current_flag = 0 WHERE current_flag = 1")
+            gate_cur = self._cx.execute(
+                "DELETE FROM cryst_publish_gates WHERE policy_id = ?",
+                (policy.policy_id,),
+            )
             self._cx.execute(
                 "INSERT OR REPLACE INTO cryst_policy_revs "
                 "(policy_id, revision_no, current_flag, policy_json, saved_ts) VALUES (?, ?, ?, ?, ?)",
                 (policy.policy_id, policy.revision_no, 1 if set_current else 0, json.dumps(policy.to_json_obj()), now_ts),
             )
-            self._emit_trace("POLICY_SAVED", policy.policy_id, policy.policy_id, {"revision_no": policy.revision_no}, now_ts)
+            self._emit_trace(
+                "POLICY_SAVED",
+                policy.policy_id,
+                policy.policy_id,
+                {
+                    "revision_no": policy.revision_no,
+                    "previous_policy_id": live_pid,
+                    "previous_revision_no": live_rev,
+                    "publish_gate_cleared": gate_cur.rowcount > 0,
+                },
+                now_ts,
+            )
             seed = self._cx.execute(
                 "SELECT 1 FROM cryst_vault_ckpts WHERE policy_id = ? AND lifecycle = 'LIVE' LIMIT 1",
                 (policy.policy_id,),
@@ -231,6 +258,11 @@ class BatchVaultRepository:
                 raise LookupError(f"campaign_lot {campaign_lot} not present in LIVE checkpoints")
             dropped_keys = [str(r["ckpt_key"]) for r in live_rows if int(r["row_seq"]) >= cut_seq]
             dropped_dedups = [str(r["dedup_key"]) for r in live_rows if int(r["row_seq"]) >= cut_seq]
+            if any(dk.startswith(RESCALE_DEDUP_PREFIX) for dk in dropped_dedups):
+                raise VaultLockConflict(
+                    f"retracting {campaign_lot} would cross a same-version rescale checkpoint; "
+                    "revert the rescale before retracting pre-rescale campaigns"
+                )
             self._cx.execute(
                 "UPDATE cryst_vault_ckpts SET lifecycle = 'RETRACTED' WHERE policy_id = ? AND row_seq >= ? AND lifecycle = 'LIVE'",
                 (pid, cut_seq),
@@ -245,6 +277,245 @@ class BatchVaultRepository:
                 raise VaultLockConflict(f"cannot retract {campaign_lot}: baseline checkpoint missing")
             self._emit_trace("CAMPAIGN_RETRACTED", campaign_lot, pid, {"dropped": dropped_keys, "note": note}, now_ts)
         return RetractOutcome(campaign_lot, tuple(dropped_keys), self._to_ckpt(fallback), note)
+
+    def rollback_policy(
+        self,
+        target_policy_id: str,
+        note: str = "",
+        expected_revision: int | None = None,
+    ) -> PolicyRollbackOutcome:
+        """Roll the active policy back to a previously registered policy.
+
+        The target policy keeps its stored revision and its LIVE checkpoint chain, so
+        downstream folding and verification resume from the original parameters. A
+        POLICY_ROLLBACK trace row records the rationale for the switch-back.
+        """
+        now_ts = int(time.time())
+        with self._cx:
+            live = self._cx.execute(
+                "SELECT policy_id, revision_no FROM cryst_policy_revs WHERE current_flag = 1"
+            ).fetchone()
+            if live is None:
+                raise LookupError("no current crystallization policy to roll back from")
+            live_pid = str(live["policy_id"])
+            live_rev = int(live["revision_no"])
+            if live_pid == target_policy_id:
+                raise VaultLockConflict(f"policy {target_policy_id} is already the active policy")
+            if expected_revision is not None and live_rev != expected_revision:
+                raise VaultLockConflict(
+                    f"policy rollback CAS failed: expected {expected_revision}, actual {live_rev}"
+                )
+            tgt = self._cx.execute(
+                "SELECT policy_json FROM cryst_policy_revs WHERE policy_id = ?",
+                (target_policy_id,),
+            ).fetchone()
+            if tgt is None:
+                raise LookupError(f"unknown crystallization policy_id: {target_policy_id}")
+            tip = self._cx.execute(
+                "SELECT * FROM cryst_vault_ckpts WHERE policy_id = ? AND lifecycle = 'LIVE' ORDER BY row_seq DESC LIMIT 1",
+                (target_policy_id,),
+            ).fetchone()
+            if tip is None:
+                raise VaultLockConflict(
+                    f"cannot roll back to {target_policy_id}: no LIVE checkpoint to resume parameters from"
+                )
+            self._cx.execute("UPDATE cryst_policy_revs SET current_flag = 0 WHERE current_flag = 1")
+            self._cx.execute(
+                "UPDATE cryst_policy_revs SET current_flag = 1 WHERE policy_id = ?",
+                (target_policy_id,),
+            )
+            self._emit_trace(
+                "POLICY_ROLLBACK",
+                target_policy_id,
+                target_policy_id,
+                {
+                    "from_policy_id": live_pid,
+                    "from_revision_no": live_rev,
+                    "to_revision_no": CrystalPolicyRev.from_json_obj(json.loads(tgt["policy_json"])).revision_no,
+                    "resumed_ckpt_key": str(tip["ckpt_key"]),
+                    "note": note,
+                },
+                now_ts,
+            )
+        return PolicyRollbackOutcome(
+            policy=CrystalPolicyRev.from_json_obj(json.loads(tgt["policy_json"])),
+            restored_ckpt=self._to_ckpt(tip),
+            previous_policy_id=live_pid,
+            previous_revision_no=live_rev,
+            note=note,
+        )
+
+    def rescale_policy(
+        self,
+        policy: CrystalPolicyRev,
+        rebased_params: tuple[float, float, float],
+        rebased_intercept: float,
+        note: str = "",
+        expected_revision: int | None = None,
+        min_calib_batches: int = 2,
+    ) -> RescaleOutcome:
+        """Apply a same-revision sieve-scale change while preserving the baseline.
+
+        The stored policy JSON is updated in place (revision_no unchanged), a new
+        checkpoint carrying the analytically rebased weights is appended on top of the
+        current tip (so the original baseline stays in the chain), and the publish
+        gate is reopened in CALIBRATING state until enough batches converge.
+        """
+        if min_calib_batches < 1:
+            raise ValueError("min_calib_batches must be >= 1")
+        now_ts = int(time.time())
+        with self._cx:
+            row = self._cx.execute(
+                "SELECT revision_no, current_flag, policy_json FROM cryst_policy_revs WHERE policy_id = ?",
+                (policy.policy_id,),
+            ).fetchone()
+            if row is None:
+                raise LookupError(f"unknown crystallization policy_id: {policy.policy_id}")
+            stored_rev = int(row["revision_no"])
+            if stored_rev != policy.revision_no:
+                raise VaultLockConflict(
+                    f"same-version rescale must keep revision_no {stored_rev}, got {policy.revision_no}"
+                )
+            if int(row["current_flag"]) != 1:
+                raise VaultLockConflict(f"rescale target {policy.policy_id} must be the active policy")
+            if expected_revision is not None and stored_rev != expected_revision:
+                raise VaultLockConflict(
+                    f"policy rescale CAS failed: expected {expected_revision}, actual {stored_rev}"
+                )
+            old_pol = CrystalPolicyRev.from_json_obj(json.loads(row["policy_json"]))
+            tip = self._cx.execute(
+                "SELECT * FROM cryst_vault_ckpts WHERE policy_id = ? AND lifecycle = 'LIVE' ORDER BY row_seq DESC LIMIT 1",
+                (policy.policy_id,),
+            ).fetchone()
+            if tip is None:
+                raise VaultLockConflict(f"cannot rescale {policy.policy_id}: baseline checkpoint missing")
+            old_tip = self._to_ckpt(tip)
+
+            self._cx.execute(
+                "UPDATE cryst_policy_revs SET policy_json = ?, saved_ts = ? WHERE policy_id = ?",
+                (json.dumps(policy.to_json_obj()), now_ts, policy.policy_id),
+            )
+            ckpt_key = f"vk-rescale-{policy.policy_id}-r{policy.revision_no}-seq{old_tip.row_seq}"
+            self._cx.execute(
+                "INSERT INTO cryst_vault_ckpts "
+                "(ckpt_key, policy_id, dedup_key, lots_json, params_json, intercept_val, "
+                "seen_kettles, lifecycle, prev_ckpt_key, stamped_ts) "
+                "VALUES (?, ?, ?, '[]', ?, ?, ?, 'LIVE', ?, ?)",
+                (
+                    ckpt_key,
+                    policy.policy_id,
+                    f"{RESCALE_DEDUP_PREFIX}{policy.policy_id}:{old_tip.ckpt_key}",
+                    json.dumps(list(rebased_params)),
+                    float(rebased_intercept),
+                    old_tip.seen_kettles,
+                    old_tip.ckpt_key,
+                    now_ts,
+                ),
+            )
+            rationale = {
+                "opened_by": "RESCALE",
+                "note": note,
+                "old_widths": list(old_pol.scale_widths),
+                "new_widths": list(policy.scale_widths),
+            }
+            self._cx.execute(
+                "INSERT INTO cryst_publish_gates "
+                "(policy_id, revision_no, state, opened_by, min_batches, seen_batches, "
+                "last_dev_um, rationale_json, updated_ts) VALUES (?, ?, 'CALIBRATING', 'RESCALE', ?, 0, 0.0, ?, ?) "
+                "ON CONFLICT(policy_id) DO UPDATE SET revision_no = excluded.revision_no, "
+                "state = 'CALIBRATING', opened_by = 'RESCALE', min_batches = excluded.min_batches, "
+                "seen_batches = 0, last_dev_um = 0.0, rationale_json = excluded.rationale_json, "
+                "updated_ts = excluded.updated_ts",
+                (policy.policy_id, policy.revision_no, int(min_calib_batches), json.dumps(rationale), now_ts),
+            )
+            self._emit_trace(
+                "POLICY_RESCALED",
+                ckpt_key,
+                policy.policy_id,
+                {
+                    "revision_no": policy.revision_no,
+                    "old_widths": list(old_pol.scale_widths),
+                    "new_widths": list(policy.scale_widths),
+                    "old_params": list(old_tip.params),
+                    "rebased_params": list(rebased_params),
+                    "old_intercept": old_tip.intercept,
+                    "rebased_intercept": float(rebased_intercept),
+                    "prev_ckpt_key": old_tip.ckpt_key,
+                    "min_calib_batches": int(min_calib_batches),
+                    "note": note,
+                },
+                now_ts,
+            )
+            self._emit_trace(
+                "GATE_OPENED",
+                policy.policy_id,
+                policy.policy_id,
+                {"opened_by": "RESCALE", "min_batches": int(min_calib_batches), "note": note},
+                now_ts,
+            )
+            sealed = self._cx.execute(
+                "SELECT * FROM cryst_vault_ckpts WHERE ckpt_key = ?", (ckpt_key,)
+            ).fetchone()
+        return RescaleOutcome(
+            policy=policy,
+            ckpt=self._to_ckpt(sealed),
+            old_params=old_tip.params,
+            new_params=tuple(float(v) for v in rebased_params),
+            old_intercept=old_tip.intercept,
+            new_intercept=float(rebased_intercept),
+            old_widths=old_pol.scale_widths,
+            new_widths=policy.scale_widths,
+            note=note,
+        )
+
+    def read_publish_gate(self, policy_id: str) -> PublishGateRow | None:
+        row = self._cx.execute(
+            "SELECT * FROM cryst_publish_gates WHERE policy_id = ?", (policy_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return PublishGateRow(
+            policy_id=str(row["policy_id"]),
+            revision_no=int(row["revision_no"]),
+            state=str(row["state"]),
+            opened_by=str(row["opened_by"]),
+            min_batches=int(row["min_batches"]),
+            seen_batches=int(row["seen_batches"]),
+            last_dev_um=float(row["last_dev_um"]),
+            rationale=json.loads(row["rationale_json"]),
+            updated_ts=int(row["updated_ts"]),
+        )
+
+    def record_gate_verdict(
+        self,
+        policy_id: str,
+        state: str,
+        seen_batches: int,
+        last_dev_um: float,
+        rationale: dict[str, Any],
+    ) -> PublishGateRow:
+        """Persist a publish-gate verdict and trace the publish/defer rationale."""
+        if state not in ("CALIBRATING", "PUBLISHED"):
+            raise ValueError(f"invalid gate state: {state}")
+        now_ts = int(time.time())
+        with self._cx:
+            cur = self._cx.execute(
+                "UPDATE cryst_publish_gates SET state = ?, seen_batches = ?, last_dev_um = ?, "
+                "rationale_json = ?, updated_ts = ? WHERE policy_id = ?",
+                (state, int(seen_batches), float(last_dev_um), json.dumps(rationale), now_ts, policy_id),
+            )
+            if cur.rowcount == 0:
+                raise LookupError(f"no publish gate registered for policy {policy_id}")
+            self._emit_trace(
+                "PREDICTION_PUBLISHED" if state == "PUBLISHED" else "PREDICTION_DEFERRED",
+                policy_id,
+                policy_id,
+                dict(rationale),
+                now_ts,
+            )
+        gate = self.read_publish_gate(policy_id)
+        assert gate is not None
+        return gate
 
     def save_quarantine(
         self,

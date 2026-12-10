@@ -10,6 +10,7 @@ from glycryst_align.granule_accum.contracts import (
     GranuleLedgerState,
     GranuleUpdateSummary,
     PolicyEpochError,
+    PublishDecision,
 )
 from glycryst_align.kettle_fold.contracts import KettleFoldCarry
 from glycryst_align.kettle_fold.service import KettleFoldService
@@ -142,6 +143,72 @@ class GranuleAccumService:
             total_weight=metrics.total_weight,
             weighted_mse=metrics.weighted_mse,
             campaign_lots=metrics.campaign_lots,
+        )
+
+    def plan_publish_gate(
+        self,
+        policy: CrystalPolicyRev,
+        update: GranuleUpdateSummary,
+    ) -> PublishDecision:
+        """Decide whether this batch's D50 predictions may be published.
+
+        Full-history recalculation is deliberately avoided: the verdict uses only
+        the current batch's weighted residual deviation (O(1) per batch). A gate in
+        CALIBRATING state requires at least `min_batches` consecutive calibration
+        batches (calibrating only the first batch could miss drift) and a deviation
+        within the policy's D50 residual limit before it publishes.
+        """
+        limit = float(policy.d50_residual_limit)
+        gate = self._vault.read_publish_gate(policy.policy_id)
+        if gate is None:
+            return PublishDecision(policy.policy_id, "PUBLISHED", True, False, 0, 0, 0.0, limit, "gate_not_open")
+        if gate.state == "PUBLISHED":
+            return PublishDecision(
+                policy.policy_id, "PUBLISHED", True, False,
+                gate.seen_batches, gate.min_batches, gate.last_dev_um, limit, "already_published",
+            )
+        if update.active_kettles <= 0:
+            return PublishDecision(
+                policy.policy_id, "CALIBRATING", False, False,
+                gate.seen_batches, gate.min_batches, gate.last_dev_um, limit, "no_active_kettles",
+            )
+
+        dev = math.sqrt(update.weighted_mse) if update.weighted_mse > 0.0 else 0.0
+        seen = gate.seen_batches + 1
+        if seen < gate.min_batches:
+            ready, reason = False, "awaiting_calibration_batches"
+        elif dev > limit:
+            ready, reason = False, "deviation_above_limit"
+        else:
+            ready, reason = True, "calibration_converged"
+        return PublishDecision(
+            policy_id=policy.policy_id,
+            state="PUBLISHED" if ready else "CALIBRATING",
+            published=ready,
+            gate_open=True,
+            seen_batches=seen,
+            min_batches=gate.min_batches,
+            last_dev_um=dev,
+            limit_um=limit,
+            reason=reason,
+        )
+
+    def commit_publish_gate(self, decision: PublishDecision) -> None:
+        """Persist a planned verdict and leave the publish/defer rationale in the trace log."""
+        if not decision.gate_open:
+            return
+        self._vault.record_gate_verdict(
+            policy_id=decision.policy_id,
+            state=decision.state,
+            seen_batches=decision.seen_batches,
+            last_dev_um=decision.last_dev_um,
+            rationale={
+                "reason": decision.reason,
+                "seen_batches": decision.seen_batches,
+                "min_batches": decision.min_batches,
+                "last_dev_um": round(decision.last_dev_um, 6),
+                "limit_um": decision.limit_um,
+            },
         )
 
     @staticmethod

@@ -70,6 +70,44 @@ class TestSieveScale(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.scaler.scale_pack(pack1, policy_id="cryst-p2")
 
+    def test_rebase_params_width_doubling_and_center_shift(self) -> None:
+        params, intercept, flags = SieveScaleService.rebase_params(
+            (-12.0, -8.5, 6.0),
+            165.0,
+            old_centers=(1.24, 180.0, 2.45),
+            old_widths=(0.15, 40.0, 0.5),
+            new_centers=(1.24, 180.0, 2.45),
+            new_widths=(0.30, 80.0, 1.0),
+        )
+        self.assertEqual(flags, ("converted", "converted", "converted"))
+        self.assertAlmostEqual(params[0], -24.0, places=9)
+        self.assertAlmostEqual(params[1], -17.0, places=9)
+        self.assertAlmostEqual(params[2], 12.0, places=9)
+        self.assertAlmostEqual(intercept, 165.0, places=9)
+
+        _, intercept_shifted, _ = SieveScaleService.rebase_params(
+            (-12.0, -8.5, 6.0),
+            165.0,
+            old_centers=(1.24, 180.0, 2.45),
+            old_widths=(0.15, 40.0, 0.5),
+            new_centers=(1.34, 170.0, 2.55),
+            new_widths=(0.15, 40.0, 0.5),
+        )
+        # b' = b + Σ p_i (c'_i - c_i) / w_i = 165 - 8.0 + 2.125 + 1.2
+        self.assertAlmostEqual(intercept_shifted, 160.325, places=9)
+
+    def test_rebase_params_dead_channels_never_reuse_old_weights(self) -> None:
+        params, _, flags = SieveScaleService.rebase_params(
+            (-12.0, -8.5, 6.0),
+            165.0,
+            old_centers=(1.24, 180.0, 2.45),
+            old_widths=(0.0, 40.0, 1e-16),
+            new_centers=(1.24, 180.0, 2.45),
+            new_widths=(0.30, 1e-15, 0.0),
+        )
+        self.assertEqual(flags, ("reset_dead_old_channel", "masked_dead_new_channel", "dead_both_channels"))
+        self.assertEqual(params, (0.0, 0.0, 0.0))
+
 
 if __name__ == "__main__":
     unittest.main()

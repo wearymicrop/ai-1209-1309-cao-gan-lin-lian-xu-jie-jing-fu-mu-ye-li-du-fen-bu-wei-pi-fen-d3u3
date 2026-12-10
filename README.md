@@ -21,6 +21,9 @@ PYTHONPATH=src python3 -m glycryst_align.cli demo
 # 运行五态重排等价、大偏移与乐观锁故障回放
 PYTHONPATH=src python3 -m glycryst_align.cli fault-replay
 
+# 回放政策切换回滚、同版改尺度与发布闸门校准全流程
+PYTHONPATH=src python3 -m glycryst_align.cli gate-replay
+
 # 运行 O(N) 粒度折叠吞吐与内存峰值基准
 PYTHONPATH=src python3 -m glycryst_align.cli bench --items 1500 --batches 15
 
@@ -34,11 +37,11 @@ PYTHONPATH=src python3 -m glycryst_align.cli serve --host 127.0.0.1 --port 8000
 
 | 子包 | 核心能力 |
 | --- | --- |
-| `glycryst_align.batch_vault` (M6) | SQLite WAL 结晶政策修订表、检查点快照、幂等键登记、乐观锁提交与迟到撤回 |
+| `glycryst_align.batch_vault` (M6) | SQLite WAL 结晶政策修订表、检查点快照、幂等键登记、乐观锁提交、迟到撤回、政策回滚与同版改尺度闸门状态 |
 | `glycryst_align.mother_intake` (M1) | 多釜母液采样微批切分、空槽/冲洗釜零权重掩码与未来时间窗越界隔离 |
-| `glycryst_align.sieve_scale` (M2) | 过饱和度/搅拌转速/母液 pH 版本化有理缩放、缺失哨兵屏蔽与零方差防除零 |
+| `glycryst_align.sieve_scale` (M2) | 过饱和度/搅拌转速/母液 pH 版本化有理缩放、缺失哨兵屏蔽、零方差防除零与改尺度权重解析重定基 |
 | `glycryst_align.kettle_fold` (M3) | 精确 `Fraction` 有理数筛分级直方图折叠与重排不变高阶矩融合 |
-| `glycryst_align.granule_accum` (M4) | 粒度分布 D50 模型微批参数累积、指数安全梯度裁剪与版本代次强绑定 |
+| `glycryst_align.granule_accum` (M4) | 粒度分布 D50 模型微批参数累积、指数安全梯度裁剪、版本代次强绑定与预测发布闸门裁决 |
 | `glycryst_align.fines_arbiter` (M5) | 细晶爆发离群釜位降权与隔离裁决，同时保护晶种投加爬坡阶段的正常工艺波动 |
 | `glycryst_align.crystal_check` (M7) | 批前批后粒度分布对账、五态等价对拍、故障回放及 O(N) 性能基准 |
 
@@ -47,7 +50,10 @@ PYTHONPATH=src python3 -m glycryst_align.cli serve --host 127.0.0.1 --port 8000
 - `GET /healthz`：服务就绪探针与当前政策修订号。
 - `GET /routes`：查看全部可用 HTTP 端点。
 - `GET /cryst/v1/policy`：读取当前生效的连续结晶政策参数。
+- `GET /cryst/v1/policy/gate`：查看当前政策的预测发布闸门状态与裁决依据。
 - `GET /cryst/v1/quarantine`：查看因细晶爆发被隔离的结晶釜分片。
+- `POST /cryst/v1/policy/rollback`：政策切换失败后回滚至原政策，模型参数自原检查点接续。
+- `POST /cryst/v1/policy/rescale`：同修订号改筛分尺度，权重解析重定基并重开校准发布闸门。
 - `POST /cryst/v1/kettles/fold`：提交多釜母液采样批次，执行粒度直方图折叠、参数更新与检查点提交。
 - `POST /cryst/v1/kettles/verify`：对输入批次执行批前批后粒度分布对账与五态等价验证。
 - `POST /cryst/v1/kettles/retract`：撤回迟到异常生产批次并恢复至上一稳定检查点。
